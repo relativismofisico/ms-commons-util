@@ -13,11 +13,105 @@ coincide con `version` de `build.gradle`).
 | `com.factoring.commons.auditoria.outbox` | Outbox transaccional de auditoría, opcional (`auditoria.outbox.*`, desde 0.5.0) |
 | `com.factoring.commons.outbox` | Outbox genérico: sobre `EventoOutbox`, `TiposDeEvento`, `OutboxPort` y publicador con cabeceras (desde 0.6.0); `eventId` propio y formato compatible con `JsonSerializer` (desde 0.6.1); un intento vencido no se entrega después (desde 0.6.2) |
 | `com.factoring.commons.outbox.idempotencia` | `ConsumoIdempotente`: efecto a lo sumo una vez por consumidor y evento (`consumo-idempotente.*`, desde 0.6.0) |
+| `com.factoring.commons.redis` | `CortocircuitoRedis`: tiempo máximo por operación de Redis (100 ms) y cortocircuito; lo usan el rate limit y la revocación (desde 0.7.0) |
+| `com.factoring.commons.revocacion` | Revocación de sesiones (S-12): `RevocacionSesiones`, difusión por Kafka, carga inicial, reconciliación, filtro y escritor de cortes (`revocacion.*`, desde 0.7.0) |
 
 Todas las dependencias de Spring, Kafka, JDBC, Mongo y ShedLock son `compileOnly`: cada pieza se registra solo si el
 servicio trae la librería correspondiente.
 
 La definición de terminado de la plataforma está en [DEFINITION_OF_DONE.md](DEFINITION_OF_DONE.md).
+
+---
+
+## 0.7.0: revocación de sesiones (S-12) y rate limit acotado
+
+Primera pieza de S-12 (diseño D+, decisiones J-18 a J-26). Commons no valida tokens: cada servicio sigue validando
+firma, vencimiento y tipo con su propio filtro JWT. Commons aporta lo que decide si un token de usuario ya validado
+quedó **cortado**, y lo que mantiene esa decisión al día en todas las instancias.
+
+### Qué cambia y qué no
+
+- **Sin activar no cambia nada.** Todo lo de revocación se registra solo con `revocacion.enabled=true`, así que subir
+  un servicio a 0.7.0 no cambia su comportamiento hasta que lo active.
+- **El `RateLimitFilter` sí cambia al subir (J-21).** Cada consulta a Redis queda acotada a 100 ms por un
+  `CortocircuitoRedis`, que se abre con 5 fallos en 10 s y prueba otra vez a los 5 s.
+  - Si Redis no responde a tiempo, falla o el cortocircuito está abierto, la petición **pasa sin límite** y queda la
+    alerta `[RATE-LIMIT-REDIS-CAIDO]`.
+  - Antes, con Redis colgado, cada petición esperaba el timeout de comando de Lettuce (60 s, que ningún servicio
+    cambia) y terminaba en error.
+  - El constructor de 0.6.x sigue disponible y usa el cortocircuito por defecto. Hay uno nuevo que recibe un
+    cortocircuito propio.
+- **Requiere Redis 6.2 o posterior**, solo en security (el escritor usa `ZADD GT`). DEV y el e2e usan `redis:7-alpine`.
+
+### Contrato entre servicios (`RevocacionConstantes`)
+
+| Elemento | Valor |
+|---|---|
+| Claim del id de usuario | `uid` (`user.ide_user`) |
+| Claims del act-as del asesor | `act=asesor` y `uid_asesor` (J-23) |
+| Corte por usuario en Redis | `revocacion:corte:<uid>` → milisegundos del corte, TTL = `revocacion.vida-maxima` (25 h) |
+| Índice | ZSET `revocacion:cortes`, member `<uid>`, score `<corteMs>` |
+| Evento | `SESION_REVOCADA` versión 1, topic `seguridad.sesion-revocada`, clave `uid`, payload `SesionRevocada(uid, corteMs, motivo, emitidoEn)`; sale por el outbox de security (`SesionRevocada.tipoDeEvento(topic)`) |
+| Regla | un token de usuario se rechaza si `iat <= floor(corteMs / 1000)`; el del mismo segundo del corte también (lado seguro) |
+| Errores | 401 `SESION_REVOCADA` (token cortado, o token de usuario sin `uid`: J-18); 503 `REVOCACION_SIN_SINCRONIZAR` (J-20) |
+
+### Piezas
+
+| Pieza | Qué hace |
+|---|---|
+| `RevocacionSesiones` | `verificar(uid, iat, escritura)`: primero la copia local; si no corta, `GET` del corte en Redis acotado por el cortocircuito. Con Redis caído decide con la copia local. Antes de la primera sincronización y sin Redis: escrituras `SIN_SINCRONIZAR`, lecturas pasan |
+| `ConsumidorDifusionRevocacion` | consumidor de **difusión**: sin grupo, `assign` sobre todas las particiones. Arranque: registra los offsets finales, sincroniza (carga inicial) y hace `seek` a esos offsets, así no pierde un corte publicado durante la carga. Si el broker no está, reintenta sin detener el servicio |
+| `PlanificadorRevocacion` | carga inicial al arrancar y reconciliación cada `revocacion.reconciliacion` (60 s) desde el ZSET, o desde el respaldo si Redis no responde. Cubre un evento perdido y una caída de Kafka |
+| `FuenteCortesRespaldo` | fuente para cuando Redis no responde. `JdbcFuenteCortes` lee `user.revocado_hasta_ms` de la base compartida (`revocacion.respaldo-jdbc.enabled=true`). Los servicios sin MySQL exponen la suya, contra el endpoint interno de security |
+| `RevocacionSesionFilter` | filtro opcional para la cadena de Spring Security, **después** del filtro JWT del servicio. Lee los atributos `ATRIBUTO_IAT` y `ATRIBUTO_UID` que deja el filtro JWT, solo para tokens de usuario. No se registra como bean: el servicio lo agrega con `addFilterAfter`. El cuerpo del error lo escribe un `RevocacionResponseWriter` (`json()` es el mínimo) |
+| `EscritorCortesRedis` | **solo security** (`revocacion.escritor.enabled=true`). Un script Lua atómico: `SET` del corte con el máximo y TTL, más `ZADD GT` en el índice. `reasegurar(cortes)` para el relay del outbox y el job de arranque (idempotente, alerta `[REVOCACION-REASEGURADA]`). `limpiarIndice()` quita del ZSET lo que ya no afecta a ningún token vivo |
+| `RevocacionMetricas` | si hay Micrometer: `revocacion.verificaciones{resultado}`, `revocacion.sincronizada`, `revocacion.difusion.conectada`, `revocacion.redis.disponible`, `revocacion.redis.no_disponible`, `revocacion.cortes.locales`, `revocacion.eventos.aplicados`, `revocacion.reconciliaciones{resultado}` |
+
+Alertas en el log: `[REVOCACION-REDIS-CAIDO]`, `[REVOCACION-SIN-SINCRONIZAR]`, `[REVOCACION-DEGRADADA]` (Redis y
+Kafka caídos a la vez), `[REVOCACION-RECONSTRUIDA]` (carga desde el respaldo) y `[REVOCACION-REASEGURADA]`.
+
+### Propiedades
+
+| Propiedad | Por defecto | Qué es |
+|---|---|---|
+| `revocacion.enabled` | `false` | activa la revocación |
+| `revocacion.topic` | `seguridad.sesion-revocada` | topic de la difusión |
+| `revocacion.vida-maxima` | `25h` | TTL de los cortes y antigüedad máxima de la carga. Nunca menos que la vida del token más largo vivo (fases A–C del diseño) |
+| `revocacion.reconciliacion` | `60s` | pausa entre reconciliaciones |
+| `revocacion.cortocircuito.timeout` / `.fallos-para-abrir` / `.ventana` / `.pausa` | `100ms` / `5` / `10s` / `5s` | J-21 |
+| `revocacion.difusion.enabled` / `.espera` / `.reintento` | `true` / `1s` / `10s` | consumidor de difusión (requiere spring-kafka) |
+| `revocacion.respaldo-jdbc.enabled` | `false` | respaldo desde la base compartida |
+| `revocacion.escritor.enabled` | `false` | escritor de cortes (solo security) |
+
+### Cómo lo adopta un servicio (S12-3 a S12-11)
+
+1. Subir a `ms-commons-util:0.7.0` y poner `revocacion.enabled=true`. Con MySQL compartido, además
+   `revocacion.respaldo-jdbc.enabled=true`.
+2. En el filtro JWT, solo para tokens de usuario ya validados:
+   `request.setAttribute(RevocacionConstantes.ATRIBUTO_IAT, iatSegundos)`, y si el token trae `uid`,
+   `request.setAttribute(RevocacionConstantes.ATRIBUTO_UID, uid)`.
+3. Agregar `new RevocacionSesionFilter(revocacion, writer)` después del filtro JWT, con el DTO de error del servicio.
+   O llamar a `revocacion.verificar(...)` desde el propio filtro.
+4. Consultas necesita además el cliente de Kafka (hoy no lo tiene). Postliquidación e instrucciones, sin MySQL,
+   necesitan su propia `FuenteCortesRespaldo` contra security.
+
+### Pruebas de 0.7.0
+
+- **Unitarias (Spock):**
+  - `CortocircuitoRedisSpec`: timeout, apertura, ventana, media apertura, cola llena e interrupción.
+  - `RevocacionSesionesSpec`: regla del segundo, copia local, J-18, J-20, carga, purga y respaldo.
+  - `ConsumidorDifusionRevocacionSpec`: con `MockConsumer`, comprueba el orden offsets → carga → `seek` y que un
+    corte publicado durante la carga no se pierde.
+  - `RevocacionSesionFilterSpec`, `RevocacionAutoConfigurationSpec`, `RevocacionMetricasSpec` y
+    `RateLimitFilterSpec` (Redis caído, colgado o con el cortocircuito abierto: la petición pasa).
+- **Con contenedores (`RevocacionContenedoresSpec`, Redis 7, Kafka y MySQL reales):**
+  - el script Lua guarda el máximo;
+  - el reaseguro es idempotente y la limpieza del índice funciona;
+  - otra instancia rechaza al instante por Redis;
+  - la carga inicial lee el ZSET;
+  - con Redis **pausado**, la decisión llega en ~100 ms;
+  - la difusión entrega a otra instancia con Redis caído;
+  - el respaldo JDBC funciona.
 
 ---
 

@@ -66,6 +66,21 @@
     </Match>
 
     <!-- ================================================================
+         Revocación de sesiones (0.7.0): mismo patrón de inyección por
+         constructor (el StringRedisTemplate del servicio y el cortocircuito
+         que crea la autoconfiguración); RevocacionProperties expone sus
+         objetos anidados (cortocircuito, difusion, respaldoJdbc, escritor)
+         porque así los enlaza Spring Boot.
+         ================================================================ -->
+    <Match>
+        <Or>
+            <Bug pattern="EI_EXPOSE_REP"/>
+            <Bug pattern="EI_EXPOSE_REP2"/>
+        </Or>
+        <Package name="~com\.factoring\.commons\.revocacion(\..*)?"/>
+    </Match>
+
+    <!-- ================================================================
          SQL con nombre de tabla configurable (0.6.0): la tabla del outbox
          y la de las marcas de consumo son configurables por servicio, así
          que el nombre se concatena en el SQL. El constructor lo valida
@@ -104,6 +119,10 @@
          *Spec, son clases Groovy de test con sus closures. -->
     <Match>
         <Class name="~com\.factoring\.commons\.auditoria\.outbox\.(OutboxIntegracionBase|KafkaDePrueba|RelojDePrueba|MedicionTomarLote)(\$.*)?"/>
+    </Match>
+    <!-- Reloj de prueba del cortocircuito y de la revocación (0.7.0): mismo criterio. -->
+    <Match>
+        <Class name="~com\.factoring\.commons\.redis\.RelojMutable(\$.*)?"/>
     </Match>
 
 </FindBugsFilter>
