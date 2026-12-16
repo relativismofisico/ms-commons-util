@@ -3,6 +3,8 @@ package com.factoring.commons.web;
 import java.io.IOException;
 import java.time.Duration;
 
+import com.factoring.commons.redis.CortocircuitoRedis;
+import com.factoring.commons.redis.RedisNoDisponibleException;
 import com.factoring.commons.util.IpUtils;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -25,6 +27,11 @@ import org.springframework.web.filter.OncePerRequestFilter;
  * era idéntico en los 10 backends — lo único que variaba de verdad era el
  * formato del cuerpo del error 429, que queda inyectado vía
  * {@link RateLimitResponseWriter} en vez de fijo acá.
+ *
+ * <p>Desde 0.7.0 (J-21) cada consulta a Redis está acotada por un {@link CortocircuitoRedis} (100 ms por defecto,
+ * se abre con 5 fallos en 10 s): si Redis no responde a tiempo, falla o el cortocircuito está abierto, la petición
+ * PASA sin límite (modo degradado) y queda la alerta {@code [RATE-LIMIT-REDIS-CAIDO]}. Antes, con Redis colgado,
+ * cada petición de cada servicio esperaba el timeout de comando de Lettuce (60 s) y terminaba en error.</p>
  */
 @Slf4j
 public class RateLimitFilter extends OncePerRequestFilter {
@@ -37,6 +44,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private final long maxRequests;
     private final long windowSeconds;
     private final RateLimitResponseWriter responseWriter;
+    private final CortocircuitoRedis cortocircuito;
 
     /**
      * Construye el filtro con el template de Redis, los límites configurados
@@ -55,6 +63,25 @@ public class RateLimitFilter extends OncePerRequestFilter {
     public RateLimitFilter(final StringRedisTemplate redisTemplate, final String serviceName,
             final boolean enabled, final long maxRequests, final long windowSeconds,
             final RateLimitResponseWriter responseWriter) {
+        this(redisTemplate, serviceName, enabled, maxRequests, windowSeconds, responseWriter,
+                new CortocircuitoRedis("rate-limit"));
+    }
+
+    /**
+     * Como el otro constructor, con un cortocircuito propio (tiempos distintos o compartido con otra pieza).
+     *
+     * @param redisTemplate  template de Redis para operaciones String
+     * @param serviceName    nombre corto del servicio, parte de la key de Redis
+     * @param enabled        si el límite está activo
+     * @param maxRequests    máximo de solicitudes por IP dentro de la ventana
+     * @param windowSeconds  duración de la ventana, en segundos
+     * @param responseWriter escribe el cuerpo de la respuesta 429
+     * @param cortocircuito  acota cada consulta a Redis; con Redis no disponible la petición pasa
+     */
+    public RateLimitFilter(final StringRedisTemplate redisTemplate, final String serviceName,
+            final boolean enabled, final long maxRequests, final long windowSeconds,
+            final RateLimitResponseWriter responseWriter, final CortocircuitoRedis cortocircuito) {
+        this.cortocircuito = cortocircuito;
         this.redisTemplate = redisTemplate;
         this.keyPrefix = "ratelimit:" + serviceName + ":";
         this.enabled = enabled;
@@ -76,9 +103,13 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
         final String ip = IpUtils.obtenerIp(request);
         final String key = keyPrefix + ip;
-        final Long count = redisTemplate.opsForValue().increment(key);
-        if (count != null && count == 1L) {
-            redisTemplate.expire(key, Duration.ofSeconds(windowSeconds));
+        final Long count;
+        try {
+            count = cortocircuito.ejecutar(() -> contar(key));
+        } catch (RedisNoDisponibleException e) {
+            log.debug("[RateLimitFilter] sin Redis, la petición pasa sin límite: {}", e.getMessage());
+            filterChain.doFilter(request, response);
+            return;
         }
 
         if (count != null && count > maxRequests) {
@@ -91,6 +122,14 @@ public class RateLimitFilter extends OncePerRequestFilter {
         }
 
         filterChain.doFilter(request, response);
+    }
+
+    private Long contar(final String key) {
+        final Long count = redisTemplate.opsForValue().increment(key);
+        if (count != null && count == 1L) {
+            redisTemplate.expire(key, Duration.ofSeconds(windowSeconds));
+        }
+        return count;
     }
 
     /**
