@@ -1,7 +1,7 @@
 package com.factoring.commons.web;
 
 import java.io.IOException;
-import java.time.Duration;
+import java.util.List;
 
 import com.factoring.commons.redis.CortocircuitoRedis;
 import com.factoring.commons.redis.RedisNoDisponibleException;
@@ -12,6 +12,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.filter.OncePerRequestFilter;
 
@@ -37,6 +39,21 @@ import org.springframework.web.filter.OncePerRequestFilter;
 public class RateLimitFilter extends OncePerRequestFilter {
 
     private static final String ACTUATOR = "/actuator";
+
+    /**
+     * S-25: incremento y caducidad en un solo paso atómico dentro de Redis. Antes eran dos órdenes (INCR y, solo si la
+     * cuenta valía 1, EXPIRE): si el EXPIRE no llegaba a aplicarse (Redis caído o reiniciado entre las dos), la clave
+     * quedaba sin caducidad y esa IP quedaba bloqueada para siempre. Además, red de seguridad: si la clave ya existe sin
+     * caducidad (TTL -1, p. ej. heredada de una versión anterior), se la vuelve a poner en esta misma llamada.
+     */
+    static final String SCRIPT_CONTAR = String.join("\n",
+            "local c = redis.call('INCR', KEYS[1])",
+            "if c == 1 or redis.call('TTL', KEYS[1]) < 0 then",
+            "  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))",
+            "end",
+            "return c");
+
+    private static final RedisScript<Long> CONTAR = new DefaultRedisScript<>(SCRIPT_CONTAR, Long.class);
 
     private final StringRedisTemplate redisTemplate;
     private final String keyPrefix;
@@ -125,11 +142,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
     }
 
     private Long contar(final String key) {
-        final Long count = redisTemplate.opsForValue().increment(key);
-        if (count != null && count == 1L) {
-            redisTemplate.expire(key, Duration.ofSeconds(windowSeconds));
-        }
-        return count;
+        return redisTemplate.execute(CONTAR, List.of(key), String.valueOf(windowSeconds));
     }
 
     /**
