@@ -1,5 +1,11 @@
 package com.factoring.commons.auditoria.outbox
 
+import org.apache.kafka.clients.admin.AdminClient
+import org.apache.kafka.clients.admin.AdminClientConfig
+import org.apache.kafka.clients.admin.NewTopic
+import org.apache.kafka.clients.producer.KafkaProducer
+import org.apache.kafka.clients.producer.ProducerRecord
+import java.util.concurrent.TimeUnit
 import com.factoring.commons.auditoria.KafkaAuditoriaPublisher
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.KafkaConsumer
@@ -42,8 +48,42 @@ final class KafkaDePrueba {
             kafka = nombrado(new KafkaContainer("apache/kafka:3.8.1"), "kafka")
             kafka.start()
             pararAlTerminar(kafka)
+            calentar(kafka.bootstrapServers)
         }
         kafka
+    }
+
+    /**
+     * T-28: el contenedor da por arrancado al broker antes de que pueda crear topics y elegir líderes. El primer envío de
+     * la JVM a un topic nuevo tardaba 3,4-3,9 s (los siguientes, ~250 ms) y, con los timeouts cortos de
+     * {@link #publicador} (max.block.ms 3 s, a propósito para el broker pausado), a veces fallaba: la prueba que
+     * publicaba primero dependía del orden. Antes de entregar el broker se crea un topic, se espera a que tenga líder y
+     * se hace un envío confirmado, con esperas holgadas que solo pagan este arranque.
+     */
+    private static void calentar(String servidores) {
+        String topic = "calentamiento-" + UUID.randomUUID()
+        AdminClient.create([(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG): servidores]).withCloseable { admin ->
+            admin.createTopics([new NewTopic(topic, 1, (short) 1)]).all().get(60, TimeUnit.SECONDS)
+            long hasta = System.currentTimeMillis() + 60_000
+            while (true) {
+                def particion = admin.describeTopics([topic]).allTopicNames().get(60, TimeUnit.SECONDS)[topic].partitions()[0]
+                if (particion.leader() != null && !particion.leader().isEmpty()) {
+                    break
+                }
+                if (System.currentTimeMillis() > hasta) {
+                    throw new IllegalStateException("el broker de prueba no eligió líder en 60 s")
+                }
+                Thread.sleep(100)
+            }
+        }
+        Map<String, Object> props = [
+                (ProducerConfig.BOOTSTRAP_SERVERS_CONFIG)     : servidores,
+                (ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG)  : StringSerializer,
+                (ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG): StringSerializer,
+                (ProducerConfig.ACKS_CONFIG)                  : "all"]
+        new KafkaProducer<String, String>(props).withCloseable { productor ->
+            productor.send(new ProducerRecord<String, String>(topic, "calentamiento", "listo")).get(60, TimeUnit.SECONDS)
+        }
     }
 
     /** Publicador real, con timeouts cortos para que un broker pausado falle rápido. */

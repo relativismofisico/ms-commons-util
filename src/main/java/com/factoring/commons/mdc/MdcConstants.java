@@ -20,6 +20,12 @@ public final class MdcConstants {
      */
     public static final String USER = "user";
 
+    /**
+     * J-71: clave MDC de la IP del cliente, ya resuelta por Tomcat ({@code RemoteIpValve}) y leída con
+     * {@code IpUtils.obtenerIp}. Es dato personal (Ley 1581): los logs que la llevan siguen la política de retención.
+     */
+    public static final String IP_CLIENTE = "ip";
+
     /** Clave MDC de la empresa del actor: el claim {@code emp} del JWT ya validado. Vacía si el token no lo trae. */
     public static final String COMPANY_ID = "companyId";
 

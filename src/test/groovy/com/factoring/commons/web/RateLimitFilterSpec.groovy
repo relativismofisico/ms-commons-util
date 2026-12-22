@@ -100,16 +100,35 @@ class RateLimitFilterSpec extends Specification {
         1 * responseWriter.writeBody(request, response)
     }
 
-    def "usa la IP de X-Forwarded-For cuando está presente, no la del socket"() {
+    def "J-71: una X-Forwarded-For falsificada por el cliente se ignora: cuenta la IP de la conexión"() {
         given:
         request.getHeader("X-Forwarded-For") >> "198.51.100.7, 10.0.0.1"
-        redisTemplate.execute(_ as RedisScript, _ as List, *_) >> 1L
 
         when:
         filter.doFilterInternal(request, response, filterChain)
 
         then:
-        1 * redisTemplate.execute(_ as RedisScript, ["ratelimit:test-service:198.51.100.7"], *_) >> 1L
+        1 * redisTemplate.execute(_ as RedisScript, ["ratelimit:test-service:" + IP], *_) >> 1L
+        0 * redisTemplate.execute(_ as RedisScript, ["ratelimit:test-service:198.51.100.7"], *_)
+    }
+
+    def "J-71: la llave del contador va normalizada (#remota)"() {
+        given:
+        def peticion = Mock(HttpServletRequest)
+        peticion.getRemoteAddr() >> remota
+        peticion.getRequestURI() >> "/api/recurso"
+        peticion.getContextPath() >> ""
+
+        when:
+        filter.doFilterInternal(peticion, response, filterChain)
+
+        then:
+        1 * redisTemplate.execute(_ as RedisScript, ["ratelimit:test-service:" + llave], *_) >> 1L
+
+        where:
+        remota                 | llave
+        "0:0:0:0:0:0:0:1"      | "127.0.0.1"
+        "2001:db8:1:2::7"      | "2001:db8:1:2::/64"
     }
 
     def "actuator (#uri, context-path '#contexto') continúa la cadena sin consultar Redis"() {

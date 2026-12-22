@@ -74,6 +74,35 @@ class RequestIdFilterSpec extends Specification {
         MDC.get("requestId") == null
         MDC.get("user") == null
         MDC.get("companyId") == null
+        MDC.get("ip") == null
+    }
+
+    def "J-71: pone la IP del cliente en el MDC durante la request y la quita al terminar"() {
+        given:
+        def request = new MockHttpServletRequest()
+        request.remoteAddr = "203.0.113.60"
+        request.addHeader("X-Forwarded-For", "198.51.100.1")
+        String vista = null
+
+        when:
+        filter.doFilter(request, response, { req, res -> vista = MDC.get("ip") } as FilterChain)
+
+        then: "la de la conexión (ya resuelta por Tomcat), no la cabecera"
+        vista == "203.0.113.60"
+        MDC.get("ip") == null
+    }
+
+    def "J-71: una IP con caracteres inseguros para el log no va al MDC"() {
+        given:
+        def request = new MockHttpServletRequest()
+        request.remoteAddr = "1.2.3.4\nFALSO [INFO] linea"
+        String vista = "sin-mirar"
+
+        when:
+        filter.doFilter(request, response, { req, res -> vista = MDC.get("ip") } as FilterChain)
+
+        then:
+        vista == null
     }
 
     def "en el dispatch de error reusa el requestId de la misma request"() {

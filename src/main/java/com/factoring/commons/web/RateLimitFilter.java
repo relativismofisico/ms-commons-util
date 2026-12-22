@@ -119,7 +119,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
         }
 
         final String ip = IpUtils.obtenerIp(request);
-        final String key = keyPrefix + ip;
+        // J-71: ::1 y 127.0.0.1 comparten contador y las IPv6 se agrupan por su /64
+        final String key = keyPrefix + IpUtils.llaveContador(ip);
         final Long count;
         try {
             count = cortocircuito.ejecutar(() -> contar(key));

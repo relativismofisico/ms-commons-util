@@ -66,20 +66,56 @@ class RateLimitFilterRedisRealSpec extends Specification {
         cortocircuito?.close()
     }
 
-    private HttpServletRequest peticion() {
+    private HttpServletRequest peticion(String ip = IP) {
         def p = Mock(HttpServletRequest)
-        p.getRemoteAddr() >> IP
+        p.getRemoteAddr() >> ip
         p.getRequestURI() >> "/api/recurso"
         p.getContextPath() >> ""
         p
     }
 
-    private int llamar() {
+    private int llamar(String ip = IP) {
         def respuesta = Mock(HttpServletResponse)
         int estado = 200
         respuesta.setStatus(_ as Integer) >> { int s -> estado = s }
-        filtro.doFilterInternal(peticion(), respuesta, Mock(FilterChain))
+        filtro.doFilterInternal(peticion(ip), respuesta, Mock(FilterChain))
         estado
+    }
+
+    def "J-71: ::1 y 127.0.0.1 comparten contador"() {
+        given:
+        redis.delete("ratelimit:prueba-s25:127.0.0.1")
+
+        when:
+        llamar("127.0.0.1")
+        llamar("0:0:0:0:0:0:0:1")
+        llamar("::1")
+
+        then:
+        redis.opsForValue().get("ratelimit:prueba-s25:127.0.0.1") == "3"
+        !redis.hasKey("ratelimit:prueba-s25:::1")
+        !redis.hasKey("ratelimit:prueba-s25:0:0:0:0:0:0:0:1")
+
+        cleanup:
+        redis.delete("ratelimit:prueba-s25:127.0.0.1")
+    }
+
+    def "J-71: dos IPv6 del mismo /64 comparten contador; las de otra /64 no"() {
+        given:
+        redis.delete(["ratelimit:prueba-s25:2001:db8:1:2::/64", "ratelimit:prueba-s25:2001:db8:1:3::/64"])
+
+        when:
+        llamar("2001:db8:1:2::a")
+        llamar("2001:db8:1:2:ffff:eeee:dddd:cccc")
+        llamar("2001:db8:1:3::a")
+
+        then:
+        redis.opsForValue().get("ratelimit:prueba-s25:2001:db8:1:2::/64") == "2"
+        redis.opsForValue().get("ratelimit:prueba-s25:2001:db8:1:3::/64") == "1"
+        redis.getExpire("ratelimit:prueba-s25:2001:db8:1:2::/64") > 0
+
+        cleanup:
+        redis.delete(["ratelimit:prueba-s25:2001:db8:1:2::/64", "ratelimit:prueba-s25:2001:db8:1:3::/64"])
     }
 
     def "S-25: una clave que quedó SIN caducidad (TTL -1) recupera la caducidad en la siguiente petición"() {
