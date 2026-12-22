@@ -23,6 +23,32 @@ La definición de terminado de la plataforma está en [DEFINITION_OF_DONE.md](DE
 
 ---
 
+## 0.7.2: IP del cliente desde Tomcat, llave normalizada e IP en el MDC (J-71)
+
+- **Cambio que obliga a configurar el servicio al subir.** `IpUtils.obtenerIp` devuelve solo `getRemoteAddr()`: ya no
+  lee `X-Forwarded-For` ni `X-Real-IP`, que puede escribir el cliente. La IP real la resuelve Tomcat con su
+  `RemoteIpValve`, que solo acepta la cabecera si la conexión viene de un proxy de confianza y toma la primera IP que no
+  sea de confianza leyendo de derecha a izquierda. Cada servicio que suba a 0.7.2 agrega:
+
+  ```yaml
+  server:
+    forward-headers-strategy: native
+    tomcat:
+      remoteip:
+        remote-ip-header: x-forwarded-for
+        internal-proxies: ${PROXIES_INTERNOS:127\.0\.0\.1|::1|0:0:0:0:0:0:0:1}
+  ```
+
+  En DEV el valor por defecto confía solo en el loopback. En QA y producción `PROXIES_INTERNOS` es el rango de IP del
+  balanceador (regex de Tomcat). Sin esto, detrás del balanceador todas las peticiones tendrían la IP del balanceador.
+- La llave del rate limit va normalizada (`IpUtils.llaveContador`): `::1` y `127.0.0.1` comparten contador y las IPv6
+  se agrupan por su prefijo /64.
+- La IP del cliente va al MDC con la clave `ip` (`MdcConstants.IP_CLIENTE`), junto a `requestId` y `user`. Para verla
+  en el log hay que agregar `%X{ip}` al patrón. Es dato personal (Ley 1581): se rige por la política de retención de
+  logs.
+- Pruebas: el broker Kafka de las pruebas se calienta antes de usarse (T-28: el primer envío de la JVM a un topic
+  nuevo podía pasar el `max.block.ms` corto de las pruebas).
+
 ## 0.7.1: el rate limit ya no deja claves sin caducidad (S-25)
 
 - `RateLimitFilter` cuenta con un solo script Lua atómico: `INCR` y `EXPIRE` en el mismo paso dentro de Redis. Antes
