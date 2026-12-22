@@ -23,6 +23,15 @@ La definición de terminado de la plataforma está en [DEFINITION_OF_DONE.md](DE
 
 ---
 
+## 0.7.1: el rate limit ya no deja claves sin caducidad (S-25)
+
+- `RateLimitFilter` cuenta con un solo script Lua atómico: `INCR` y `EXPIRE` en el mismo paso dentro de Redis. Antes
+  eran dos órdenes y el `EXPIRE` solo iba con la cuenta en 1; si no llegaba a aplicarse (Redis caído o reiniciado entre
+  las dos), la clave quedaba sin caducidad y esa IP quedaba bloqueada para siempre en ese servicio (429 a todo).
+- Red de seguridad: si la clave ya existe sin caducidad (TTL -1, por ejemplo heredada de una versión anterior), la
+  misma llamada se la vuelve a poner. Subir a 0.7.1 repara solas las claves que hayan quedado así.
+- Sin cambios de configuración ni de API pública; el comportamiento con Redis caído (J-21) no cambia.
+
 ## 0.7.0: revocación de sesiones (S-12) y rate limit acotado
 
 Primera pieza de S-12 (diseño D+, decisiones J-18 a J-26). Commons no valida tokens: cada servicio sigue validando
